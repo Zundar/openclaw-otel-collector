@@ -1,0 +1,399 @@
+extensions:
+  basicauth/grafana_cloud:
+    client_auth:
+      username: ${env:GRAFANA_CLOUD_OTLP_INSTANCE_ID}
+      password: ${env:GRAFANA_CLOUD_OTLP_API_KEY}
+  health_check:
+    endpoint: 0.0.0.0:13133
+  file_storage/logs:
+    directory: /var/lib/otelcol/file-storage
+    create_directory: true
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  host_metrics:
+    collection_interval: 60s
+    root_path: /hostfs
+    scrapers:
+      cpu: {}
+      disk: {}
+      filesystem: {}
+      load: {}
+      memory: {}
+      paging: {}
+  docker_stats:
+    endpoint: unix:///var/run/docker.sock
+    api_version: "1.44"
+    collection_interval: 60s
+    timeout: 10s
+    metrics:
+      container.pids.count:
+        enabled: true
+      container.pids.limit:
+        enabled: true
+  filelog/search_router:
+    include: ["${env:SEARCH_ROUTER_DOCKER_LOG_PATH}"]
+    start_at: end
+    storage: file_storage/logs
+    include_file_name: false
+    include_file_path: false
+    operators:
+      - id: parse_docker_json
+        type: json_parser
+        parse_from: body
+      - id: set_search_router_service
+        type: add
+        field: resource["service.name"]
+        value: search-router
+      - id: parse_search_router_json
+        type: json_parser
+        parse_from: attributes.log
+      - id: promote_trace_id
+        type: move
+        if: 'attributes.traceId != nil'
+        from: attributes.traceId
+        to: attributes.trace_id
+      - id: promote_span_id
+        type: move
+        if: 'attributes.spanId != nil'
+        from: attributes.spanId
+        to: attributes.span_id
+
+  # Existing rsyslog receives both system and user journals; auth is excluded there.
+  filelog/system_services:
+    include: [/hostfs/var/log/syslog]
+    start_at: end
+    storage: file_storage/logs
+    max_log_size: 64KiB
+    max_concurrent_files: 64
+    poll_interval: 1s
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    operators:
+      - type: regex_parser
+        regex: '^(?P<timestamp>\S+|[A-Z][a-z]{2} +[0-9]+ [0-9:]+) +(?P<host>\S+) +(?P<service>[a-zA-Z0-9_.@-]+)(?:\[[0-9]+\])?: (?P<message>.*)$'
+        on_error: drop
+        timestamp:
+          parse_from: attributes.timestamp
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.999999999Z07:00'
+          on_error: send
+      - type: move
+        from: attributes.service
+        to: resource["service.name"]
+      - type: move
+        from: attributes.message
+        to: body
+      - type: add
+        field: resource["host.name"]
+        value: "${env:OTEL_COLLECTOR_HOST_NAME:-localhost}"
+  filelog/docker_operations:
+    include: [/var/lib/docker/containers/*/*-json.log]
+    exclude: ["${env:SEARCH_ROUTER_DOCKER_LOG_PATH}"]
+    start_at: end
+    storage: file_storage/logs
+    max_log_size: 64KiB
+    max_concurrent_files: 64
+    poll_interval: 1s
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    include_file_path: true
+    operators:
+      - type: json_parser
+        on_error: drop
+        timestamp:
+          parse_from: attributes.time
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.999999999Z07:00'
+          on_error: send
+      - type: regex_parser
+        parse_from: attributes["log.file.path"]
+        regex: '^/var/lib/docker/containers/(?P<container_id>[a-f0-9]{64})/'
+        on_error: drop
+      - type: move
+        from: attributes.container_id
+        to: resource["container.id"]
+      - type: move
+        from: attributes.log
+        to: body
+      - type: add
+        field: resource["service.name"]
+        value: docker-runtime
+      - type: add
+        field: resource["host.name"]
+        value: "${env:OTEL_COLLECTOR_HOST_NAME:-localhost}"
+
+processors:
+  # Keep operational Gateway diagnostics without a second application trace tree.
+  filter/gateway_diagnostics:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["service.name"] == "openclaw-gateway" and not IsMatch(name, "^openclaw\\.(liveness\\.warning|tool\\.(execution|loop)|harness\\.run|memory\\.pressure|diagnostic\\.phase)$")'
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 192
+    spike_limit_mib: 48
+  resource_detection:
+    detectors: [env]
+    timeout: 2s
+    override: true
+  batch:
+    timeout: 10s
+    send_batch_size: 1024
+    send_batch_max_size: 2048
+  filter/logs_allowlist:
+    error_mode: propagate
+    logs:
+      log_record:
+        - 'resource.attributes["service.name"] != "search-router" and resource.attributes["service.name"] != "openclaw-gateway" and resource.attributes["service.name"] != "rental-watch" and resource.attributes["service.name"] != "rate_watcher_bot"'
+        - 'resource.attributes["service.name"] == "openclaw-gateway" and attributes["openclaw.event"] != "watchlist.command.started" and attributes["openclaw.event"] != "watchlist.command.finished" and attributes["openclaw.event"] != "watchlist.command.failed"'
+        - 'resource.attributes["service.name"] == "rate_watcher_bot" and severity_number < SEVERITY_NUMBER_WARN'
+  transform/watchlist_correlation:
+    error_mode: propagate
+    log_statements:
+      - context: log
+        statements:
+          - 'set(attributes["trace_id"], attributes["openclaw.correlation_trace_id"]) where attributes["openclaw.correlation_trace_id"] != nil'
+          - 'delete_key(attributes, "openclaw.correlation_trace_id")'
+          - 'set(attributes["span_id"], attributes["openclaw.correlation_span_id"]) where attributes["openclaw.correlation_span_id"] != nil'
+          - 'delete_key(attributes, "openclaw.correlation_span_id")'
+
+  transform/operational_projection:
+    error_mode: propagate
+    log_statements:
+      - context: log
+        error_mode: silent
+        statements:
+          - 'delete_key(attributes, "music.cleanup.parsed")'
+          - 'set(attributes["music.cleanup.parsed"], ParseJSON(body)) where Len(body) <= 65536 and IsMatch(body, "^[[:space:]]*(\\{|\\[[[:space:]]*(\\]|\\[|\\{|\"|-|[0-9]|true|false|null))")'
+      - context: log
+        statements:
+          - 'set(cache["event"], "unclassified")'
+          - 'set(cache["diagnostic"], false)'
+          - 'set(cache["cleanup"], attributes["music.cleanup.parsed"])'
+          - 'delete_key(attributes, "music.cleanup.parsed")'
+          - 'set(cache["travel_envelope"], ExtractPatterns(body, "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} \\[(?:INFO|WARNING|ERROR)\\] (?P<payload>\\{\"event\":\"travel[.]pipeline[.]completed\",\"failures\":[0-9]{1,12},\"status\":\"(?:success|partial|failed|skipped|dry_run)\"\\})$")) where resource.attributes["service.name"] == "travel-assistant-pipeline"'
+          - 'set(cache["travel_outcome"], ParseJSON(cache["travel_envelope"]["payload"])) where cache["travel_envelope"]["payload"] != nil'
+          - 'set(cache["event"], "stderr") where attributes["stream"] == "stderr"'
+          - 'set(cache["event"], "health_daily_stage") where IsMatch(body, "^health_daily_stage phase=(start|end) stage=(ingest[.]manifest|ingest[.]drive2|ingest[.]drive1|qc|reconcile|insights[.]daily|render_process[.]daily|insights[.]weekly|render_process[.]weekly)( result=(ok|failed))?$")'
+          - 'set(cache["event"], "flaresolverr.health_observed") where IsMatch(body, "^flaresolverr[.]health_observed utc=(?P<utc>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z) container_id=(?P<container_id>[a-f0-9]{64}|unknown) started_at=(?P<started_at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z|unknown) identity=(?P<identity>verified|unavailable) health=(?P<health>healthy|starting|unhealthy|unknown) docker_classification=(?P<docker_classification>success|failed|missing|unknown) reason=(?P<reason>fresh_success|startup_grace|stale|unhealthy|missing|runner_unavailable|runner_denied|invalid_metadata|identity_unverified|clock_skew|failed) age_sec=(?P<age_sec>[0-9]{1,12}([.][0-9]{1,3})?|unavailable)$") and resource.attributes["service.name"] == "flaresolverr-watchdog"'
+          - 'set(cache["flaresolverr_health_valid"], true) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(cache["event"], "service_started") where IsMatch(body, "(?i)(started |starting |listening |ready to |startup complete)")'
+          - 'set(cache["event"], "service_stopped") where IsMatch(body, "(?i)(stopped |stopping |shutdown complete)")'
+          - 'set(cache["event"], "recovery") where IsMatch(body, "(?i)(recovery|watchdog|restart)")'
+          - 'set(cache["event"], "error") where IsMatch(body, "(?i)(error|exception|failed|failure|fatal|panic|traceback)") and cache["event"] != "health_daily_stage"'
+          - 'set(cache["event"], "travel.pipeline.completed") where cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and cache["travel_outcome"]["status"] == "success" and cache["travel_outcome"]["failures"] == 0 and IsMatch(body, "[[]INFO[]] ")'
+          - 'set(cache["event"], "travel.pipeline.dry_run") where cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and cache["travel_outcome"]["status"] == "dry_run" and cache["travel_outcome"]["failures"] == 0 and IsMatch(body, "[[]INFO[]] ")'
+          - 'set(cache["event"], "travel.pipeline.skipped") where cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and cache["travel_outcome"]["status"] == "skipped" and cache["travel_outcome"]["failures"] == 0 and IsMatch(body, "[[]WARNING[]] ")'
+          - 'set(cache["event"], "travel.pipeline.incomplete") where cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and not (cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and cache["travel_outcome"]["status"] == "success" and cache["travel_outcome"]["failures"] == 0 and IsMatch(body, "[[]INFO[]] ") or cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and cache["travel_outcome"]["status"] == "dry_run" and cache["travel_outcome"]["failures"] == 0 and IsMatch(body, "[[]INFO[]] ") or cache["travel_outcome"] != nil and attributes["stream"] != "stderr" and cache["travel_outcome"]["status"] == "skipped" and cache["travel_outcome"]["failures"] == 0 and IsMatch(body, "[[]WARNING[]] "))'
+          - 'set(cache["event"], "music.generation.completed") where resource.attributes["service.name"] == "music-generation" and IsMatch(body, "^\\{\"assembly_wall_seconds\":(?P<assembly_wall_seconds>[0-9]+(?:[.][0-9]+)?),\"audio_seconds\":(?P<audio_seconds>[0-9]+),\"delivery_status\":\"(?P<delivery_status>pending|sending|delivered|ambiguous|failed|blocked_missing_route|unknown)\",\"event\":\"music[.]generation[.]completed\",\"inference_wall_seconds\":(?P<inference_wall_seconds>[0-9]+(?:[.][0-9]+)?),\"job_id\":\"(?P<job_id>[0-9a-f]{32})\",(?:\"memory_measurement_coverage\":\"(?P<memory_measurement_coverage>current_attempt|unknown)\",\"memory_measurement_scope\":\"(?P<memory_measurement_scope>worker_unit)\",\"memory_measurement_source\":\"(?P<memory_measurement_source>cgroup_v2|unknown)\",\"memory_peak_bytes\":(?P<memory_peak_bytes>[0-9]{1,19}|\"unknown\"),\"memory_unit\":\"(?P<memory_unit>bytes)\",)?\"model_family\":\"(?P<model_family>local_stable_audio_3)\",\"model_revision\":\"(?P<model_revision>[0-9a-f]{40})\",(?:\"model_variant\":\"(?P<model_variant>medium/same-l/w8a8)\",)?\"status\":\"(?P<status>done)\",\"timing_coverage\":\"(?P<timing_coverage>complete|partial|unknown)\",\"total_wall_seconds\":(?P<total_wall_seconds>[0-9]+(?:[.][0-9]+)?)\\}$")'
+          - 'set(cache["event"], "music.generation.failed") where resource.attributes["service.name"] == "music-generation" and IsMatch(body, "music[.]generation[.]failed")'
+          - 'set(cache["event"], "geo_map_render_backend_error") where IsMatch(body, "geo_map_render_failure kind=backend_error")'
+          - 'set(cache["event"], "geo_map_render_timeout") where IsMatch(body, "geo_map_render_failure kind=timeout")'
+          - 'set(cache["event"], "geo_map_render_malformed_output") where IsMatch(body, "geo_map_render_failure kind=malformed_output")'
+          - 'set(cache["event"], "geo_map_render_invalid_url") where IsMatch(body, "geo_map_render_failure kind=invalid_url")'
+          - 'set(cache["event"], "geo_map_render_exec_error") where IsMatch(body, "geo_map_render_failure kind=exec_error")'
+          - 'set(cache["event"], "transcript_event_null_event_json") where IsMatch(body, "transcript_event_quarantined .*reason=null_event_json")'
+          - 'set(cache["event"], "transcript_event_invalid_json") where IsMatch(body, "transcript_event_quarantined .*reason=invalid_json")'
+          - 'set(cache["event"], "transcript_event_non_object_event") where IsMatch(body, "transcript_event_quarantined .*reason=non_object_event")'
+          - 'set(cache["event"], "transcript_event_oversized_event_json") where IsMatch(body, "transcript_event_quarantined .*reason=oversized_event_json")'
+          - 'set(cache["event"], "transcript_event_invalid_event_structure") where IsMatch(body, "transcript_event_quarantined .*reason=invalid_event_structure")'
+          - 'set(cache["event"], "no_space_left") where IsMatch(body, "(?i)(no space left|database or disk is full|not enough free space|reason=no_space_left)")'
+          - 'set(cache["event"], "permission_denied") where IsMatch(body, "(?i)(permission denied|operation not permitted|reason=permission_denied)")'
+          - 'set(cache["event"], "database_locked") where IsMatch(body, "(?i)(database is locked|database is busy|reason=database_locked)")'
+          - 'set(cache["event"], "database_corrupt") where IsMatch(body, "(?i)(database disk image is malformed|file is not a database|reason=database_corrupt)")'
+          - 'set(cache["event"], "connection_failed") where IsMatch(body, "(?i)(connection refused|connection reset|network is unreachable|temporary failure in name resolution)")'
+          - 'set(cache["event"], "timeout") where IsMatch(body, "(?i)(timed out|timeout|time out)")'
+          - 'set(cache["event"], "browser_start_failed") where IsMatch(body, "(?i)(Xvfb failed|Xvfb .*did not become ready|browser.*(crashed|failed to start))")'
+          - 'set(cache["event"], "http_failure") where IsMatch(body, "(?i)HTTP(?:/[0-9.]+)?(?: Error)? [45][0-9][0-9]|status(?:_code)?[=: ]+[45][0-9][0-9]")'
+          - 'set(cache["event"], "process_crash") where IsMatch(body, "(?i)(SIG(SEGV|ABRT|BUS|ILL|KILL)|signal=[0-9]+|process .* (crashed|exited with (code|status) [1-9])|exit (code|status)[=: ]+[1-9][0-9]*)")'
+          - 'set(cache["event"], "oom_kill") where IsMatch(body, "(?i)(out of memory|oom.?killed|oom-kill|oom killer|killed process|exit code 137)")'
+          - 'set(cache["event"], "security_denied") where IsMatch(body, "(?i)(apparmor.*denied|seccomp.*(denied|violation|type=1326)|audit.*(denied|type=AVC|type=1326)|permission denied|operation not permitted|\\bEPERM\\b)")'
+          - 'set(cache["event"], "recovery_failed") where IsMatch(body, "(?i)(recovery|watchdog|restart).*(failed|failure|error|timeout|crash|denied|killed|SIG(SEGV|ABRT|BUS|ILL|KILL)|HTTP(?:/[0-9.]+)?(?: Error)? [45][0-9][0-9])")'
+          - 'set(cache["event"], "start_limit_hit") where IsMatch(body, "(?i)start-limit-hit")'
+          - 'set(cache["event"], "music.cleanup.completed") where resource.attributes["service.name"] == "music-generation-cleanup" and Len(body) <= 1024 and IsMap(cache["cleanup"]) and attributes["stream"] == nil and Len(cache["cleanup"]) == 6 and (IsInt(cache["cleanup"]["count"]) or IsDouble(cache["cleanup"]["count"])) and cache["cleanup"]["count"] >= 0 and cache["cleanup"]["count"] <= 9007199254740991 and cache["cleanup"]["count"] == Int(cache["cleanup"]["count"]) and (IsInt(cache["cleanup"]["deleted_count"]) or IsDouble(cache["cleanup"]["deleted_count"])) and cache["cleanup"]["deleted_count"] >= 0 and cache["cleanup"]["deleted_count"] <= 9007199254740991 and cache["cleanup"]["deleted_count"] == Int(cache["cleanup"]["deleted_count"]) and (IsInt(cache["cleanup"]["errors"]) or IsDouble(cache["cleanup"]["errors"])) and cache["cleanup"]["errors"] >= 0 and cache["cleanup"]["errors"] <= 9007199254740991 and cache["cleanup"]["errors"] == Int(cache["cleanup"]["errors"]) and (IsInt(cache["cleanup"]["bytes"]) or IsDouble(cache["cleanup"]["bytes"])) and cache["cleanup"]["bytes"] >= 0 and cache["cleanup"]["bytes"] <= 9007199254740991 and cache["cleanup"]["bytes"] == Int(cache["cleanup"]["bytes"]) and cache["cleanup"]["deleted_count"] <= cache["cleanup"]["count"] and cache["cleanup"]["event"] == "music.cleanup.completed" and cache["cleanup"]["outcome"] == "success" and cache["cleanup"]["errors"] == 0'
+          - 'set(cache["event"], "music.cleanup.incomplete") where resource.attributes["service.name"] == "music-generation-cleanup" and Len(body) <= 1024 and IsMap(cache["cleanup"]) and attributes["stream"] == nil and Len(cache["cleanup"]) == 6 and (IsInt(cache["cleanup"]["count"]) or IsDouble(cache["cleanup"]["count"])) and cache["cleanup"]["count"] >= 0 and cache["cleanup"]["count"] <= 9007199254740991 and cache["cleanup"]["count"] == Int(cache["cleanup"]["count"]) and (IsInt(cache["cleanup"]["deleted_count"]) or IsDouble(cache["cleanup"]["deleted_count"])) and cache["cleanup"]["deleted_count"] >= 0 and cache["cleanup"]["deleted_count"] <= 9007199254740991 and cache["cleanup"]["deleted_count"] == Int(cache["cleanup"]["deleted_count"]) and (IsInt(cache["cleanup"]["errors"]) or IsDouble(cache["cleanup"]["errors"])) and cache["cleanup"]["errors"] >= 0 and cache["cleanup"]["errors"] <= 9007199254740991 and cache["cleanup"]["errors"] == Int(cache["cleanup"]["errors"]) and (IsInt(cache["cleanup"]["bytes"]) or IsDouble(cache["cleanup"]["bytes"])) and cache["cleanup"]["bytes"] >= 0 and cache["cleanup"]["bytes"] <= 9007199254740991 and cache["cleanup"]["bytes"] == Int(cache["cleanup"]["bytes"]) and cache["cleanup"]["deleted_count"] <= cache["cleanup"]["count"] and cache["cleanup"]["event"] == "music.cleanup.incomplete" and cache["cleanup"]["outcome"] == "partial" and cache["cleanup"]["errors"] > 0'
+          - 'set(cache["event"], "music.cleanup.failed") where resource.attributes["service.name"] == "music-generation-cleanup" and Len(body) <= 1024 and IsMap(cache["cleanup"]) and attributes["stream"] == nil and Len(cache["cleanup"]) == 2 and cache["cleanup"]["event"] == "music.cleanup.failed" and cache["cleanup"]["outcome"] == "failed"'
+          - 'set(cache["event"], "unclassified") where IsMatch(body, "otelcol[.]component[.]id")'
+          - 'set(cache["event"], "unclassified") where (resource.attributes["service.name"] == "music-generation-cleanup" or (cache["cleanup"] == nil and IsMatch(body, "^[[:space:]]*(\\{|\\[[[:space:]]*(\\]|\\[|\\{|\"|-|[0-9]|true|false|null))")) or IsMatch(body, "music[.]cleanup[.]") or (cache["cleanup"] != nil and IsMatch(String(cache["cleanup"]), "music[.]cleanup[.]"))) and not (cache["event"] == "music.cleanup.completed" or cache["event"] == "music.cleanup.incomplete" or cache["event"] == "music.cleanup.failed")'
+          - 'set(cache["event"], "flaresolverr.health_observed") where cache["flaresolverr_health_valid"] == true'
+          - 'set(cache["event"], "unclassified") where IsMatch(body, "^flaresolverr[.]health_observed ") and cache["flaresolverr_health_valid"] != true'
+          - 'set(cache["diagnostic"], true) where cache["event"] == "stderr" or cache["event"] == "error" or cache["event"] == "music.generation.completed" or cache["event"] == "music.generation.failed" or cache["event"] == "no_space_left" or cache["event"] == "permission_denied" or cache["event"] == "database_locked" or cache["event"] == "database_corrupt" or cache["event"] == "connection_failed" or cache["event"] == "timeout" or cache["event"] == "browser_start_failed" or cache["event"] == "http_failure" or cache["event"] == "process_crash" or cache["event"] == "oom_kill" or cache["event"] == "security_denied" or cache["event"] == "recovery_failed" or cache["event"] == "start_limit_hit"'
+          - 'set(time, observed_time) where time == 0'
+          - 'set(severity_number, SEVERITY_NUMBER_ERROR)'
+          - 'set(severity_number, SEVERITY_NUMBER_UNSPECIFIED) where cache["event"] == "stderr"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "health_daily_stage"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "service_started"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "service_stopped"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "recovery"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "travel.pipeline.completed"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "travel.pipeline.dry_run"'
+          - 'set(severity_number, SEVERITY_NUMBER_WARN) where cache["event"] == "travel.pipeline.skipped"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "music.generation.completed"'
+          - 'set(severity_number, SEVERITY_NUMBER_INFO) where cache["event"] == "music.cleanup.completed"'
+          - 'set(severity_number, SEVERITY_NUMBER_WARN) where cache["event"] == "music.cleanup.incomplete"'
+          - 'set(cache["stage_fields"], ExtractPatterns(body, "health_daily_stage phase=(?P<phase>start|end) stage=(?P<stage>ingest[.]manifest|ingest[.]drive2|ingest[.]drive1|qc|reconcile|insights[.]daily|render_process[.]daily|insights[.]weekly|render_process[.]weekly)")) where cache["event"] == "health_daily_stage"'
+          - 'set(cache["health_fields"], ExtractPatterns(body, "^flaresolverr[.]health_observed utc=(?P<utc>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z) container_id=(?P<container_id>[a-f0-9]{64}|unknown) started_at=(?P<started_at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z|unknown) identity=(?P<identity>verified|unavailable) health=(?P<health>healthy|starting|unhealthy|unknown) docker_classification=(?P<docker_classification>success|failed|missing|unknown) reason=(?P<reason>fresh_success|startup_grace|stale|unhealthy|missing|runner_unavailable|runner_denied|invalid_metadata|identity_unverified|clock_skew|failed) age_sec=(?P<age_sec>[0-9]{1,12}([.][0-9]{1,3})?|unavailable)")) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(cache["stage_end"], ExtractPatterns(body, "health_daily_stage phase=end stage=(?P<stage>ingest[.]manifest|ingest[.]drive2|ingest[.]drive1|qc|reconcile|insights[.]daily|render_process[.]daily|insights[.]weekly|render_process[.]weekly) result=(?P<result>ok|failed)")) where cache["event"] == "health_daily_stage"'
+          - 'set(cache["unit_match"], ExtractPatterns(body, "(?P<unit>[A-Za-z0-9_.@-]{1,246}[.](service|timer))")) where resource.attributes["service.name"] == "systemd" and (cache["event"] == "service_started" or cache["event"] == "service_stopped") and IsMatch(body, "[A-Za-z0-9_.@-]{1,246}[.](service|timer)")'
+          - 'set(cache["music_fields"], ExtractPatterns(body, "^\\{\"assembly_wall_seconds\":(?P<assembly_wall_seconds>[0-9]+(?:[.][0-9]+)?),\"audio_seconds\":(?P<audio_seconds>[0-9]+),\"delivery_status\":\"(?P<delivery_status>pending|sending|delivered|ambiguous|failed|blocked_missing_route|unknown)\",\"event\":\"music[.]generation[.]completed\",\"inference_wall_seconds\":(?P<inference_wall_seconds>[0-9]+(?:[.][0-9]+)?),\"job_id\":\"(?P<job_id>[0-9a-f]{32})\",(?:\"memory_measurement_coverage\":\"(?P<memory_measurement_coverage>current_attempt|unknown)\",\"memory_measurement_scope\":\"(?P<memory_measurement_scope>worker_unit)\",\"memory_measurement_source\":\"(?P<memory_measurement_source>cgroup_v2|unknown)\",\"memory_peak_bytes\":(?P<memory_peak_bytes>[0-9]{1,19}|\"unknown\"),\"memory_unit\":\"(?P<memory_unit>bytes)\",)?\"model_family\":\"(?P<model_family>local_stable_audio_3)\",\"model_revision\":\"(?P<model_revision>[0-9a-f]{40})\",(?:\"model_variant\":\"(?P<model_variant>medium/same-l/w8a8)\",)?\"status\":\"(?P<status>done)\",\"timing_coverage\":\"(?P<timing_coverage>complete|partial|unknown)\",\"total_wall_seconds\":(?P<total_wall_seconds>[0-9]+(?:[.][0-9]+)?)\\}$")) where cache["event"] == "music.generation.completed"'
+          - 'keep_keys(attributes, [])'
+          - 'set(attributes["job_id"], cache["music_fields"]["job_id"]) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["memory_measurement_coverage"], cache["music_fields"]["memory_measurement_coverage"]) where cache["event"] == "music.generation.completed" and cache["music_fields"]["memory_measurement_coverage"] != nil'
+          - 'set(attributes["memory_measurement_scope"], cache["music_fields"]["memory_measurement_scope"]) where cache["event"] == "music.generation.completed" and cache["music_fields"]["memory_measurement_scope"] != nil'
+          - 'set(attributes["memory_measurement_source"], cache["music_fields"]["memory_measurement_source"]) where cache["event"] == "music.generation.completed" and cache["music_fields"]["memory_measurement_source"] != nil'
+          - 'set(attributes["memory_unit"], cache["music_fields"]["memory_unit"]) where cache["event"] == "music.generation.completed" and cache["music_fields"]["memory_unit"] != nil'
+          - 'set(attributes["memory_peak_bytes"], Int(cache["music_fields"]["memory_peak_bytes"])) where cache["event"] == "music.generation.completed" and cache["music_fields"]["memory_measurement_source"] == "cgroup_v2"'
+          - 'set(attributes["model_family"], cache["music_fields"]["model_family"]) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["model_revision"], cache["music_fields"]["model_revision"]) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["model_variant"], cache["music_fields"]["model_variant"]) where cache["event"] == "music.generation.completed" and cache["music_fields"]["model_variant"] != nil'
+          - 'set(attributes["status"], cache["music_fields"]["status"]) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["delivery_status"], cache["music_fields"]["delivery_status"]) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["timing_coverage"], cache["music_fields"]["timing_coverage"]) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["audio_seconds"], Int(cache["music_fields"]["audio_seconds"])) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["inference_wall_seconds"], Double(cache["music_fields"]["inference_wall_seconds"])) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["assembly_wall_seconds"], Double(cache["music_fields"]["assembly_wall_seconds"])) where cache["event"] == "music.generation.completed"'
+          - 'set(attributes["total_wall_seconds"], Double(cache["music_fields"]["total_wall_seconds"])) where cache["event"] == "music.generation.completed"'
+          - 'keep_keys(resource.attributes, ["service.name", "host.name", "container.id"])'
+          - 'set(attributes["event.code"], cache["event"])'
+          - 'set(attributes["stage"], cache["stage_fields"]["stage"]) where cache["event"] == "health_daily_stage"'
+          - 'set(attributes["phase"], cache["stage_fields"]["phase"]) where cache["event"] == "health_daily_stage"'
+          - 'set(attributes["result"], cache["stage_end"]["result"]) where cache["event"] == "health_daily_stage" and cache["stage_end"]["result"] != nil'
+          - 'set(attributes["event.utc"], cache["health_fields"]["utc"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["container_id"], cache["health_fields"]["container_id"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["started_at"], cache["health_fields"]["started_at"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["identity"], cache["health_fields"]["identity"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["health"], cache["health_fields"]["health"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["docker_classification"], cache["health_fields"]["docker_classification"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["reason"], cache["health_fields"]["reason"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["age_sec"], cache["health_fields"]["age_sec"]) where cache["event"] == "flaresolverr.health_observed"'
+          - 'set(attributes["run_type"], "daily") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] == "health-daily"'
+          - 'set(attributes["run_type"], "weekly") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] == "health-daily-weekly"'
+          - 'set(attributes["run_type"], "healthcheck") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] == "health-daily-healthcheck"'
+          - 'set(attributes["run_type"], "manual") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] != "health-daily" and resource.attributes["service.name"] != "health-daily-weekly" and resource.attributes["service.name"] != "health-daily-healthcheck"'
+          - 'set(attributes["unit"], "health-daily.service") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] == "health-daily"'
+          - 'set(attributes["unit"], "health-daily-weekly.service") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] == "health-daily-weekly"'
+          - 'set(attributes["unit"], "health-daily-healthcheck.service") where cache["event"] == "health_daily_stage" and resource.attributes["service.name"] == "health-daily-healthcheck"'
+          - 'set(attributes["unit"], cache["unit_match"]["unit"]) where cache["unit_match"]["unit"] != nil'
+          - 'replace_pattern(body, "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]") where cache["diagnostic"] == true'
+          - 'replace_pattern(body, "(?im)((?:authorization|proxy-authorization|cookie|set-cookie)\\s*:\\s*)[^\\r\\n]+", "$$1[REDACTED]") where cache["diagnostic"] == true'
+          - 'replace_pattern(body, "(?i)(bearer\\s+)[A-Za-z0-9._~+/-]+=*", "$$1[REDACTED]") where cache["diagnostic"] == true'
+          - 'replace_pattern(body, "(?i)(\\\"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|client[_-]?secret|secret[_-]?access[_-]?key|cookie|set-cookie|authorization|private[_ -]?key)\\\"\\s*:\\s*\\\")[^\\\"]*(\\\"){1}", "$$1[REDACTED]$$2") where cache["diagnostic"] == true'
+          - 'replace_pattern(body, "(?i)([?&](?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|token|access[_-]?token|secret|sig|signature|api[_-]?key|password|auth|code)=)[^&#\\s]+", "$$1[REDACTED]") where cache["diagnostic"] == true'
+          - 'replace_pattern(body, "(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|client[_-]?secret|secret[_-]?access[_-]?key|cookie|authorization|private[_ -]?key)\\s*[:=]\\s*)(?:\"[^\"]*\"|''[^'']*''|[^\\s,;&]+)", "$$1[REDACTED]") where cache["diagnostic"] == true'
+          - 'set(body, Concat(["operational: ", cache["event"]], "")) where resource.attributes["service.name"] == "travel-assistant-pipeline"'
+          - 'set(attributes["status"], cache["travel_outcome"]["status"]) where cache["event"] == "travel.pipeline.completed" or cache["event"] == "travel.pipeline.dry_run" or cache["event"] == "travel.pipeline.skipped" or cache["event"] == "travel.pipeline.incomplete"'
+          - 'set(attributes["failures"], Int(cache["travel_outcome"]["failures"])) where cache["event"] == "travel.pipeline.completed" or cache["event"] == "travel.pipeline.dry_run" or cache["event"] == "travel.pipeline.skipped" or cache["event"] == "travel.pipeline.incomplete"'
+          - 'set(body, Concat(["operational: ", cache["event"]], "")) where resource.attributes["service.name"] == "music-generation-cleanup"'
+          - 'set(attributes["outcome"], cache["cleanup"]["outcome"]) where cache["event"] == "music.cleanup.completed" or cache["event"] == "music.cleanup.incomplete" or cache["event"] == "music.cleanup.failed"'
+          - 'set(attributes["count"], Int(cache["cleanup"]["count"])) where (cache["event"] == "music.cleanup.completed" or cache["event"] == "music.cleanup.incomplete" or cache["event"] == "music.cleanup.failed") and cache["event"] != "music.cleanup.failed"'
+          - 'set(attributes["deleted_count"], Int(cache["cleanup"]["deleted_count"])) where (cache["event"] == "music.cleanup.completed" or cache["event"] == "music.cleanup.incomplete" or cache["event"] == "music.cleanup.failed") and cache["event"] != "music.cleanup.failed"'
+          - 'set(attributes["errors"], Int(cache["cleanup"]["errors"])) where (cache["event"] == "music.cleanup.completed" or cache["event"] == "music.cleanup.incomplete" or cache["event"] == "music.cleanup.failed") and cache["event"] != "music.cleanup.failed"'
+          - 'set(attributes["bytes"], Int(cache["cleanup"]["bytes"])) where (cache["event"] == "music.cleanup.completed" or cache["event"] == "music.cleanup.incomplete" or cache["event"] == "music.cleanup.failed") and cache["event"] != "music.cleanup.failed"'
+          - 'set(body, Concat(["operational: ", cache["event"]], "")) where cache["diagnostic"] == false'
+  filter/operational_projection:
+    error_mode: propagate
+    logs:
+      log_record:
+        - 'attributes["event.code"] == "unclassified"'
+        - 'resource.attributes["service.name"] == "rate_watcher_bot"'
+
+exporters:
+  otlp_http/grafana_cloud:
+    endpoint: ${env:GRAFANA_CLOUD_OTLP_ENDPOINT}
+    auth:
+      authenticator: basicauth/grafana_cloud
+    compression: gzip
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 256
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+  otlp_http/grafana_cloud_traces:
+    endpoint: ${env:GRAFANA_CLOUD_OTLP_ENDPOINT}
+    auth:
+      authenticator: basicauth/grafana_cloud
+    compression: gzip
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 256
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+  otlp_http/betterstack_traces:
+    endpoint: ${env:BETTERSTACK_OTLP_ENDPOINT}
+    headers:
+      Authorization: Bearer ${env:BETTERSTACK_OTLP_SOURCE_TOKEN}
+    compression: gzip
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 256
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+  otlp_http/jaeger:
+    endpoint: http://jaeger:4318
+    compression: gzip
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 256
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+
+service:
+  extensions: [basicauth/grafana_cloud, health_check, file_storage/logs]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    metrics:
+      receivers: [host_metrics, docker_stats, otlp]
+      processors: [memory_limiter, resource_detection, batch]
+      exporters: [otlp_http/grafana_cloud]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/gateway_diagnostics, batch]
+      exporters: [otlp_http/grafana_cloud_traces, otlp_http/jaeger, otlp_http/betterstack_traces]
+    logs:
+      receivers: [otlp, filelog/search_router]
+      processors: [memory_limiter, filter/logs_allowlist, transform/watchlist_correlation, batch]
+      exporters: [otlp_http/grafana_cloud]
+    logs/operations:
+      receivers: [filelog/system_services, filelog/docker_operations]
+      processors: [memory_limiter, transform/operational_projection, filter/operational_projection, batch]
+      exporters: [otlp_http/grafana_cloud]
