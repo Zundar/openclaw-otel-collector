@@ -1,0 +1,22 @@
+{
+  "width": 1200,
+  "fps": 25,
+  "duration": 5.0,
+  "colors": 192,
+  "reveals": [
+    {
+      "id": "trace-ingest",
+      "axis": "x",
+      "start": 0.24,
+      "end": 1.16,
+      "exit": {"start": 4.08, "end": 4.8}
+    },
+    {
+      "id": "trace-export",
+      "axis": "x",
+      "start": 1.12,
+      "end": 2.04,
+      "exit": {"start": 4.08, "end": 4.8}
+    }
+  ]
+}
