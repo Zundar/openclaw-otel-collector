@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="516" viewBox="0 0 1200 516" role="img" aria-labelledby="title desc">
+  <title id="title">OpenClaw OTel Collector</title>
+  <desc id="desc">OTLP spans are filtered and batched by the Collector, then sent to Grafana Cloud, Jaeger and Better Stack through separate export queues.</desc>
+
+  <rect width="1200" height="516" fill="#101820"/>
+  <path d="M0 0h1200v6H0z" fill="#c3f48c"/>
+
+  <g font-family="system-ui, sans-serif" fill="#f4f7fa">
+    <text x="62" y="104" font-size="76" font-weight="700" letter-spacing="-3">OpenClaw OTel Collector</text>
+    <text x="66" y="159" font-size="40" fill="#aebfce">Route metrics, logs and traces.</text>
+    <path d="M66 201h1068" stroke="#344655" stroke-width="2"/>
+
+    <g fill="#c3f48c">
+      <rect x="66" y="230" width="14" height="14" rx="3"/>
+      <text x="98" y="250" font-size="35" font-weight="650">Trace routing</text>
+    </g>
+
+    <g fill="none" stroke="#5f7689" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M286 380h106m-13-8 13 8-13 8"/>
+      <path d="M686 380h64m0 0v-80h68m-68 80h68m-68 0v80h68m-13-168 13 8-13 8m0 64 13 8-13 8m0 64 13 8-13 8"/>
+    </g>
+
+    <g id="trace-ingest" fill="none" stroke="#c3f48c" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M286 380h106m-13-8 13 8-13 8"/>
+    </g>
+    <g id="trace-export" fill="none" stroke="#c3f48c" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M686 380h64m0 0v-80h68m-68 80h68m-68 0v80h68m-13-168 13 8-13 8m0 64 13 8-13 8m0 64 13 8-13 8"/>
+    </g>
+
+    <g fill="#182631" stroke="#344655" stroke-width="2">
+      <rect x="66" y="324" width="220" height="112" rx="14"/>
+      <rect x="402" y="313" width="284" height="134" rx="14" stroke="#8dba67"/>
+      <rect x="828" y="270" width="306" height="60" rx="12"/>
+      <rect x="828" y="350" width="306" height="60" rx="12"/>
+      <rect x="828" y="430" width="306" height="60" rx="12"/>
+    </g>
+
+    <g font-weight="700" font-size="44">
+      <text x="90" y="372">OTLP</text>
+      <text x="432" y="371">Collector</text>
+    </g>
+    <g font-size="30" fill="#aebfce">
+      <text x="90" y="409">Spans</text>
+      <text x="432" y="413">Filter + batch</text>
+    </g>
+
+    <g font-size="32" font-weight="600">
+      <text x="851" y="312">Grafana Cloud</text>
+      <text x="851" y="392">Jaeger</text>
+      <text x="851" y="472">Better Stack</text>
+    </g>
+  </g>
+</svg>
